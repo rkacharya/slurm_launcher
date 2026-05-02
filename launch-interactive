@@ -1,0 +1,765 @@
+#!/usr/bin/python3.9
+"""SLURM Interactive Session Launcher — TUI wrapper for srun --pty bash."""
+
+import curses
+import json
+import os
+import pathlib
+import shlex
+import sys
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# Constants & defaults
+# ---------------------------------------------------------------------------
+
+CLUSTERS = ['htc', 'smp', 'gpu', 'mpi', 'invest', 'teach']
+
+DEFAULTS = {
+    'cluster':     'htc',
+    'partition':   '',
+    'nodes':       1,
+    'cores':       4,
+    'mem_gb':      16,
+    'time_h':      1,
+    'time_m':      0,
+    'gpus':        0,
+    'account':     '',
+    'qos':         '',
+    'reservation': '',
+    'job_name':    '',
+    'constraint':  '',
+    'licenses':    '',
+    'openmp':      False,
+    'export':      'ALL',
+}
+
+MIN_TERM_W = 80
+MIN_TERM_H = 22
+
+HELP_LINES = [
+    "Key Bindings",
+    "",
+    "  Tab / Down / Enter    Next field",
+    "  Shift+Tab / Up        Previous field",
+    "  Left / Right          Cycle cluster; numeric +/- 1",
+    "  Digit keys            Type value into field",
+    "  Backspace             Delete last character",
+    "  Space / y / n         Toggle OpenMP on/off",
+    "  a                     Expand/collapse advanced options",
+    "  F5                    Launch (from any field)",
+    "  F10                   Quit (from any field)",
+    "  Enter on [Launch]     Validate and submit",
+    "  q / Esc               Cancel and exit",
+    "  ?                     Show/hide this help",
+]
+
+
+# ---------------------------------------------------------------------------
+# Command builder — calls srun directly, no caps or restrictions
+# ---------------------------------------------------------------------------
+
+def build_command(v: dict) -> str:
+    cores_flag = '--cpus-per-task' if v.get('openmp') else '--ntasks-per-node'
+    export_val = v.get('export') or 'ALL'
+    parts = [
+        'srun',
+        f"-M {v['cluster']}",
+        f"--export={export_val}",
+        f"--nodes={v['nodes']}",
+        f"{cores_flag}={v['cores']}",
+        f"--mem={v['mem_gb']}g",
+        f"--time={v['time_h']}:{v['time_m']:02d}",
+    ]
+    if v.get('gpus', 0) > 0:
+        parts.append(f"--gres=gpu:{v['gpus']}")
+    if v.get('partition'):
+        parts.append(f"--partition={v['partition']}")
+    if v.get('account'):
+        parts.append(f"--account={v['account']}")
+    if v.get('qos'):
+        parts.append(f"--qos={v['qos']}")
+    if v.get('reservation'):
+        parts.append(f"--reservation={v['reservation']}")
+    if v.get('job_name'):
+        parts.append(f"--job-name={v['job_name']}")
+    if v.get('constraint'):
+        parts.append(f"--constraint={v['constraint']}")
+    if v.get('licenses'):
+        parts.append(f"--licenses={v['licenses']}")
+    parts.append('--pty bash')
+    return ' '.join(parts)
+
+
+# ---------------------------------------------------------------------------
+# TUI Form
+# ---------------------------------------------------------------------------
+
+ALL_FIELDS = [
+    # (field_id, label, type, section, hint)
+    ('cluster',     'Cluster',      'cycle',   'core',     '<  > to cycle'),
+    ('partition',   'Partition',    'text',    'core',     ''),
+    ('nodes',       'Nodes',        'numeric', 'core',     ''),
+    ('cores',       'Cores/node',   'numeric', 'core',     ''),
+    ('mem_gb',      'Memory (GB)',  'numeric', 'core',     ''),
+    ('time_h',      'Time (hours)', 'numeric', 'core',     '>= 1'),
+    ('time_m',      'Time (min)',   'numeric', 'core',     '0-59'),
+    ('gpus',        'GPUs',         'numeric', 'core',     'omitted if 0'),
+    ('account',     'Account',      'text',    'advanced', '-A'),
+    ('qos',         'QOS',          'text',    'advanced', '-q'),
+    ('reservation', 'Reservation',  'text',    'advanced', '--reservation'),
+    ('job_name',    'Job name',     'text',    'advanced', '-J'),
+    ('constraint',  'Constraint',   'text',    'advanced', '-C'),
+    ('licenses',    'Licenses',     'text',    'advanced', '-L'),
+    ('openmp',      'OpenMP mode',  'toggle',  'advanced', 'swaps cores flag'),
+    ('export',      'Export env',   'text',    'advanced', '--export'),
+    ('__launch__',  'Launch',       'button',  'buttons',  ''),
+    ('__cancel__',  'Cancel',       'button',  'buttons',  ''),
+]
+
+# Color pair IDs
+C_TITLE   = 1
+C_FOCUSED = 2
+C_PREVIEW = 3
+C_NORMAL  = 4
+C_LAUNCH  = 5
+C_ERROR   = 6
+C_DIM     = 7
+C_TV      = 8
+C_GROUND  = 9
+C_PLAYER  = 11
+
+
+# ---------------------------------------------------------------------------
+# TV Widget — mini runner animation
+# ---------------------------------------------------------------------------
+
+class MiniRunner:
+    """Simple pre-scripted runner animation for the TV widget."""
+    SCROLL_EVERY = 3
+    PERIOD       = 30
+    OBS_COLS     = [22, 7]
+    JUMP_AHEAD   = 5
+
+    def __init__(self):
+        self.tick_n   = 0
+        self.scroll   = 0
+        self.anim_f   = 0
+        self.airborne = False
+        self.jump_v   = 0.0
+        self.char_row = 0.0
+
+    def _obstacle_screen_col(self, iw: int) -> list:
+        cols = []
+        for oc in self.OBS_COLS:
+            col = (oc - self.scroll) % self.PERIOD
+            if 0 <= col < iw:
+                cols.append(col)
+        return cols
+
+    def tick(self, iw: int):
+        self.tick_n += 1
+        if self.tick_n % self.SCROLL_EVERY == 0:
+            self.scroll += 1
+        player_col = 3
+        if not self.airborne:
+            for oc in self._obstacle_screen_col(iw):
+                if 0 < oc - player_col <= self.JUMP_AHEAD:
+                    self.jump_v   = -1.6
+                    self.airborne = True
+                    break
+        if self.airborne:
+            self.char_row += self.jump_v
+            self.jump_v   += 0.3
+            if self.char_row >= 0.0:
+                self.char_row = 0.0
+                self.jump_v   = 0.0
+                self.airborne = False
+        if self.tick_n % 4 == 0 and not self.airborne:
+            self.anim_f = 1 - self.anim_f
+
+
+class SlurmForm:
+    TV_LEFT = 51
+    TV_TOP  = 3
+    TV_W    = 28
+    TV_H    = 16
+
+    def __init__(self, stdscr, initial_values: dict) -> None:
+        self.stdscr = stdscr
+        self.values = initial_values.copy()
+        self.buffers: dict = {}
+        self.cur = 0
+        self.show_adv = False
+        self.error_msg = ''
+        self.show_help = False
+        self.tv = MiniRunner()
+
+    # ------------------------------------------------------------------
+    # Field helpers
+    # ------------------------------------------------------------------
+
+    def _visible(self):
+        return [f for f in ALL_FIELDS
+                if f[3] != 'advanced' or self.show_adv]
+
+    def _find(self, field_id: str) -> int:
+        for i, f in enumerate(self._visible()):
+            if f[0] == field_id:
+                return i
+        return -1
+
+    def _commit(self, field_id: str) -> None:
+        if field_id not in self.buffers:
+            return
+        buf = self.buffers.pop(field_id)
+        ftype = next((f[2] for f in ALL_FIELDS if f[0] == field_id), None)
+        if ftype == 'numeric':
+            try:
+                self.values[field_id] = max(0, int(buf))
+            except ValueError:
+                pass
+        elif ftype == 'text':
+            self.values[field_id] = buf
+
+    def _display(self, field_id: str, ftype: str) -> str:
+        if field_id in self.buffers:
+            return self.buffers[field_id]
+        val = self.values.get(field_id, '')
+        if ftype == 'toggle':
+            return 'ON' if val else 'OFF'
+        return str(val) if val != '' else ''
+
+    # ------------------------------------------------------------------
+    # Colors
+    # ------------------------------------------------------------------
+
+    def _init_colors(self) -> None:
+        if not curses.has_colors():
+            return
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(C_TITLE,   curses.COLOR_WHITE,  curses.COLOR_BLUE)
+        curses.init_pair(C_FOCUSED, curses.COLOR_BLACK,  curses.COLOR_CYAN)
+        curses.init_pair(C_PREVIEW, curses.COLOR_YELLOW, -1)
+        curses.init_pair(C_NORMAL,  curses.COLOR_WHITE,  -1)
+        curses.init_pair(C_LAUNCH,  curses.COLOR_GREEN,  -1)
+        curses.init_pair(C_ERROR,   curses.COLOR_RED,    -1)
+        curses.init_pair(C_DIM,     curses.COLOR_WHITE,  -1)
+        curses.init_pair(C_TV,      curses.COLOR_CYAN,   -1)
+        curses.init_pair(C_GROUND,  curses.COLOR_GREEN,  -1)
+        curses.init_pair(C_PLAYER,  curses.COLOR_MAGENTA,-1)
+
+    def _attr(self, pair_id: int, bold: bool = False) -> int:
+        attr = curses.color_pair(pair_id) if curses.has_colors() else curses.A_NORMAL
+        return attr | (curses.A_BOLD if bold else 0)
+
+    # ------------------------------------------------------------------
+    # Drawing
+    # ------------------------------------------------------------------
+
+    def _draw(self) -> None:
+        self.stdscr.erase()
+        h, w = self.stdscr.getmaxyx()
+
+        if h < MIN_TERM_H or w < MIN_TERM_W:
+            self.stdscr.addstr(0, 0,
+                f"Terminal too small (need {MIN_TERM_W}x{MIN_TERM_H}, have {w}x{h})"[:w - 1])
+            self.stdscr.refresh()
+            return
+
+        # Title
+        title = " SLURM Interactive Session Launcher"
+        self.stdscr.attron(self._attr(C_TITLE, bold=True))
+        self.stdscr.addstr(0, 0, title.ljust(w - 1))
+        self.stdscr.attroff(self._attr(C_TITLE, bold=True))
+
+        # Command preview — wrap across two lines
+        cmd = build_command(self.values)
+        self.stdscr.attron(self._attr(C_PREVIEW))
+        line1 = cmd[:w - 2]
+        self.stdscr.addstr(1, 1, line1)
+        if len(cmd) > w - 2:
+            line2 = ("  " + cmd[w - 2:])[:w - 2]
+            self.stdscr.addstr(2, 1, line2)
+            sep_row = 3
+        else:
+            sep_row = 2
+        self.stdscr.attroff(self._attr(C_PREVIEW))
+        self.stdscr.addstr(sep_row, 0, ("─" * (w - 1))[:w - 1])
+
+        # Fields
+        row = sep_row + 2
+        label_w = 14
+        val_w   = 13
+        vf = self._visible()
+
+        for idx, (fid, label, ftype, section, hint) in enumerate(vf):
+            if ftype == 'button':
+                continue
+            if row >= h - 3:
+                break
+
+            is_focused = (idx == self.cur)
+
+            # Adjust Cores label to reflect OpenMP state
+            if fid == 'cores':
+                label = 'CPUs/task' if self.values.get('openmp') else 'Cores/node'
+
+            # Section header for advanced block
+            if fid == 'account':
+                self.stdscr.attron(self._attr(C_TITLE))
+                hdr = " ADVANCED OPTIONS "
+                self.stdscr.addstr(row, 2, hdr[:w - 3])
+                self.stdscr.attroff(self._attr(C_TITLE))
+                row += 1
+                if row >= h - 3:
+                    break
+
+            # Label column
+            self.stdscr.attron(self._attr(C_NORMAL))
+            self.stdscr.addstr(row, 2, f"{label:<{label_w}}"[:label_w])
+            self.stdscr.attroff(self._attr(C_NORMAL))
+
+            # Value box
+            val_str = self._display(fid, ftype)
+            if ftype == 'cycle':
+                inner = f"< {val_str:^9} >"
+            elif ftype == 'toggle':
+                inner = f"  {val_str:<9}  "
+            else:
+                inner = f" {val_str:<{val_w}}"
+            box = f"[{inner}]"
+
+            col = 2 + label_w + 1
+            if is_focused:
+                self.stdscr.attron(self._attr(C_FOCUSED, bold=True))
+            else:
+                self.stdscr.attron(self._attr(C_NORMAL))
+            safe = box[:w - col - 1]
+            self.stdscr.addstr(row, col, safe)
+            if is_focused:
+                self.stdscr.attroff(self._attr(C_FOCUSED, bold=True))
+            else:
+                self.stdscr.attroff(self._attr(C_NORMAL))
+
+            # Hint
+            if hint:
+                hcol = col + len(box) + 2
+                if hcol < w - 5:
+                    self.stdscr.attron(self._attr(C_DIM) | curses.A_DIM)
+                    self.stdscr.addstr(row, hcol, hint[:w - hcol - 1])
+                    self.stdscr.attroff(self._attr(C_DIM) | curses.A_DIM)
+
+            row += 1
+
+        # Advanced toggle line
+        if row < h - 3:
+            row += 1
+            adv_text = f"  [a] Advanced Options ({'expanded' if self.show_adv else 'collapsed'})"
+            self.stdscr.attron(self._attr(C_DIM) | curses.A_DIM)
+            self.stdscr.addstr(row, 0, adv_text[:w - 1])
+            self.stdscr.attroff(self._attr(C_DIM) | curses.A_DIM)
+            row += 2
+
+        # Buttons
+        if row < h - 1:
+            launch_focused = (self.cur == self._find('__launch__'))
+            cancel_focused = (self.cur == self._find('__cancel__'))
+
+            self.stdscr.attron(
+                self._attr(C_LAUNCH, bold=True) if launch_focused
+                else self._attr(C_NORMAL, bold=True))
+            self.stdscr.addstr(row, 4, "[ Launch ] F5")
+            self.stdscr.attroff(self._attr(C_LAUNCH, bold=True))
+
+            self.stdscr.attron(
+                self._attr(C_ERROR, bold=True) if cancel_focused
+                else self._attr(C_NORMAL, bold=True))
+            self.stdscr.addstr(row, 20, "[ Cancel ] F10")
+            self.stdscr.attroff(self._attr(C_ERROR, bold=True))
+
+        # Bottom status / error bar
+        bottom = h - 1
+        if self.error_msg:
+            self.stdscr.attron(self._attr(C_ERROR, bold=True))
+            self.stdscr.addstr(bottom, 0, f" {self.error_msg}"[:w - 1])
+            self.stdscr.attroff(self._attr(C_ERROR, bold=True))
+        else:
+            bar = " Tab/↑↓: nav  ←/→: adjust  a: adv  ?: help  F5: launch  F10: quit"
+            self.stdscr.attron(self._attr(C_DIM) | curses.A_DIM)
+            self.stdscr.addstr(bottom, 0, bar[:w - 1])
+            self.stdscr.attroff(self._attr(C_DIM) | curses.A_DIM)
+
+        if self.show_help:
+            self._draw_help(h, w)
+
+        self._draw_tv(h, w)
+        self.stdscr.refresh()
+
+    def _draw_tv(self, h: int, w: int) -> None:
+        """Draw 1980s CRT TV cabinet with mini runner animation."""
+        tv  = self.tv
+        tl  = self.TV_LEFT
+        tt  = self.TV_TOP
+        tw  = self.TV_W
+        th  = self.TV_H
+
+        if tl + tw >= w or tt + th >= h:
+            return
+
+        def sa(row, col, s, attr=0):
+            if row < 0 or row >= h - 1 or col < 0 or col >= w - 1:
+                return
+            s = s[:max(0, w - 1 - col)]
+            if s:
+                try:
+                    self.stdscr.addstr(row, col, s, attr)
+                except curses.error:
+                    pass
+
+        cab  = self._attr(C_TV, bold=True)
+        dim  = self._attr(C_DIM) | curses.A_DIM
+        scr  = self._attr(C_TV, bold=True)
+        gnd  = self._attr(C_GROUND, bold=True)
+        plr  = self._attr(C_PLAYER, bold=True)
+        obs  = self._attr(C_ERROR, bold=True)
+
+        ctrl_w = 7
+        dv_col = tl + tw - ctrl_w - 1
+
+        # Antennas
+        ant_l = tl + tw // 4
+        ant_r = tl + tw - tw // 4
+        if tt >= 2:
+            sa(tt - 2, ant_l - 1, '/\\', dim)
+            sa(tt - 2, ant_r,     '/\\', dim)
+            sa(tt - 1, ant_l - 2, '/',   dim)
+            sa(tt - 1, ant_r + 2, '\\',  dim)
+
+        # Cabinet
+        sa(tt, tl, ('╭' + '─' * (tw - 2) + '╮')[:tw], cab)
+        label = 'S L U R M - T V'
+        sa(tt + 1, tl, ('│' + label.center(tw - 2) + '│')[:tw], cab)
+        sep = '├' + '─' * (dv_col - tl - 1) + '┬' + '─' * (tl + tw - dv_col - 2) + '┤'
+        sa(tt + 2, tl, sep[:tw], cab)
+
+        play_top = tt + 3
+        play_bot = tt + th - 4
+        for r in range(play_top, play_bot + 1):
+            sa(r, tl,          '│', cab)
+            sa(r, dv_col,      '│', cab)
+            sa(r, tl + tw - 1, '│', cab)
+
+        # Screen glass
+        gl = tl + 1
+        gr = dv_col - 1
+        sa(play_top, gl, '╭' + '─' * (gr - gl - 1) + '╮', scr)
+        sa(play_bot, gl, '╰' + '─' * (gr - gl - 1) + '╯', scr)
+        for r in range(play_top + 1, play_bot):
+            sa(r, gl, '│', scr)
+            sa(r, gr, '│', scr)
+
+        sx0 = gl + 1
+        sx1 = gr - 1
+        iw  = sx1 - sx0 + 1
+        sy0 = play_top + 1
+        sy1 = play_bot - 1
+        ih  = sy1 - sy0 + 1
+
+        for r in range(sy0, sy1 + 1):
+            sa(r, sx0, (' ' * iw)[:iw], dim if r % 2 == 0 else 0)
+
+        # Control panel
+        cx = dv_col + 2
+        ph = play_bot - play_top
+        sa(play_top + max(1, ph // 4),     cx, 'CH+', cab)
+        sa(play_top + max(2, ph // 4 + 1), cx, '(∪)',  cab)
+        sa(play_top + max(3, ph // 2),     cx, 'VOL', cab)
+        sa(play_top + max(4, ph // 2 + 1), cx, '(∪)',  cab)
+        sa(play_top + max(5, ph * 3 // 4), cx, '[ ■]', cab)
+
+        # Grille
+        gs = '├' + '─' * (dv_col - tl - 1) + '┴' + '─' * (tl + tw - dv_col - 2) + '┤'
+        sa(tt + th - 3, tl, gs[:tw], cab)
+        sa(tt + th - 2, tl + 1, ('░' * (tw - 2))[:tw - 2], dim)
+        sa(tt + th - 1, tl, ('╰' + '─' * (tw - 2) + '╯')[:tw], cab)
+
+        # Mini runner animation
+        if ih < 3 or iw < 6:
+            return
+        ground_row  = sy1 - 1
+        player_col  = sx0 + 3
+
+        for r in range(sy0, sy0 + max(1, ih // 3)):
+            for c in range(sx0, sx1 + 1):
+                if (c * 5 + r * 11 + tv.scroll) % 29 == 0:
+                    sa(r, c, '.', dim)
+
+        sa(ground_row + 1, sx0, ('▓' * iw)[:iw], gnd)
+
+        for oc in tv._obstacle_screen_col(iw):
+            obs_c = sx0 + oc
+            if sx0 <= obs_c <= sx1:
+                sa(ground_row,     obs_c, '█', obs)
+                sa(ground_row - 1, obs_c, '▐', obs)
+
+        jump_offset = int(tv.char_row)
+        player_row  = ground_row + jump_offset
+        char = '↑' if tv.airborne else ('►' if tv.anim_f == 0 else '▶')
+        if sy0 <= player_row <= ground_row:
+            sa(player_row, player_col, char, plr)
+
+    def _draw_help(self, h: int, w: int) -> None:
+        box_h = len(HELP_LINES) + 4
+        box_w = max(len(l) for l in HELP_LINES) + 6
+        box_y = max(0, (h - box_h) // 2)
+        box_x = max(0, (w - box_w) // 2)
+
+        for dy in range(box_h):
+            y = box_y + dy
+            if y >= h:
+                break
+            self.stdscr.attron(self._attr(C_TITLE))
+            self.stdscr.addstr(y, box_x, (" " * box_w)[:w - box_x])
+            self.stdscr.attroff(self._attr(C_TITLE))
+
+        self.stdscr.attron(self._attr(C_TITLE, bold=True))
+        self.stdscr.addstr(box_y + 1, box_x + 3,
+                           ("SLURM Launcher — " + HELP_LINES[0])[:box_w - 4])
+        self.stdscr.attroff(self._attr(C_TITLE, bold=True))
+
+        for i, line in enumerate(HELP_LINES[1:], start=2):
+            y = box_y + i + 1
+            if y >= h:
+                break
+            self.stdscr.attron(self._attr(C_NORMAL))
+            self.stdscr.addstr(y, box_x + 3, line[:box_w - 4])
+            self.stdscr.attroff(self._attr(C_NORMAL))
+
+        self.stdscr.attron(self._attr(C_DIM) | curses.A_DIM)
+        self.stdscr.addstr(box_y + box_h - 1, box_x + 3,
+                           "(any key to close)"[:box_w - 4])
+        self.stdscr.attroff(self._attr(C_DIM) | curses.A_DIM)
+
+    # ------------------------------------------------------------------
+    # Validation — lightweight, no artificial caps
+    # ------------------------------------------------------------------
+
+    def _validate(self) -> bool:
+        v = self.values
+        if not (0 <= v.get('time_m', 0) <= 59):
+            self.error_msg = "Time minutes must be 0–59"
+            self.cur = self._find('time_m')
+            return False
+        if v.get('time_h', 0) == 0 and v.get('time_m', 0) == 0:
+            self.error_msg = "Time must be at least 1 minute"
+            self.cur = self._find('time_m')
+            return False
+        for fid, label in [('nodes', 'Nodes'), ('cores', 'Cores'), ('mem_gb', 'Memory')]:
+            if v.get(fid, 0) < 1:
+                self.error_msg = f"{label} must be >= 1"
+                self.cur = self._find(fid)
+                return False
+        if v.get('gpus', 0) < 0:
+            self.error_msg = "GPUs cannot be negative"
+            self.cur = self._find('gpus')
+            return False
+        return True
+
+    # ------------------------------------------------------------------
+    # Key handling
+    # ------------------------------------------------------------------
+
+    def _handle_key(self, key: int) -> Optional[str]:
+        # Dismiss help first
+        if self.show_help:
+            self.show_help = False
+            return None
+
+        self.error_msg = ''
+        vf = self._visible()
+        n  = len(vf)
+        fid, label, ftype, section, hint = vf[self.cur]
+
+        # F5 = launch, F10 = quit — function keys are never swallowed by the terminal
+        if key == curses.KEY_F5:
+            for f in ALL_FIELDS:
+                self._commit(f[0])
+            return 'launch'
+        if key == curses.KEY_F10:
+            return 'cancel'
+
+        # q and Esc only quit when not typing in a text field
+        if key == 27:
+            return 'cancel'
+        if key == ord('q') and ftype not in ('text', 'toggle', 'cycle'):
+            return 'cancel'
+
+        if key == ord('?'):
+            self.show_help = True
+            return None
+        if key == ord('a') and ftype not in ('text',):
+            self._commit(fid)
+            self.show_adv = not self.show_adv
+            vf2 = self._visible()
+            if self.cur >= len(vf2):
+                self.cur = len(vf2) - 1
+            return None
+
+        # Navigation
+        if key in (9, curses.KEY_DOWN):          # Tab or Down
+            self._commit(fid)
+            self.cur = (self.cur + 1) % n
+            return None
+        if key in (curses.KEY_BTAB, curses.KEY_UP):
+            self._commit(fid)
+            self.cur = (self.cur - 1) % n
+            return None
+
+        # Button field
+        if ftype == 'button':
+            if key in (10, 13, curses.KEY_ENTER):
+                if fid == '__launch__':
+                    for f in ALL_FIELDS:
+                        self._commit(f[0])
+                    return 'launch'
+                return 'cancel'
+            if key == curses.KEY_RIGHT:
+                self.cur = (self.cur + 1) % n
+            elif key == curses.KEY_LEFT:
+                self.cur = (self.cur - 1) % n
+            return None
+
+        # Cycle field (cluster)
+        if ftype == 'cycle':
+            idx = CLUSTERS.index(self.values['cluster'])
+            if key in (curses.KEY_RIGHT, 10, 13, curses.KEY_ENTER):
+                self.values['cluster'] = CLUSTERS[(idx + 1) % len(CLUSTERS)]
+            elif key == curses.KEY_LEFT:
+                self.values['cluster'] = CLUSTERS[(idx - 1) % len(CLUSTERS)]
+            return None
+
+        # Toggle field
+        if ftype == 'toggle':
+            if key in (ord(' '), ord('y'), 10, 13, curses.KEY_ENTER,
+                       curses.KEY_RIGHT, curses.KEY_LEFT):
+                self.values[fid] = not self.values[fid]
+            elif key == ord('n'):
+                self.values[fid] = False
+            return None
+
+        # Numeric field
+        if ftype == 'numeric':
+            if key == curses.KEY_RIGHT:
+                self._commit(fid)
+                self.values[fid] = self.values.get(fid, 0) + 1
+                return None
+            if key == curses.KEY_LEFT:
+                self._commit(fid)
+                self.values[fid] = max(0, self.values.get(fid, 0) - 1)
+                return None
+            if key in (10, 13, curses.KEY_ENTER):
+                self._commit(fid)
+                self.cur = (self.cur + 1) % n
+                return None
+            buf = self.buffers.get(fid, str(self.values.get(fid, '')))
+            if key in (curses.KEY_BACKSPACE, 127, 8):
+                self.buffers[fid] = buf[:-1]
+            elif 48 <= key <= 57:
+                self.buffers[fid] = buf + chr(key)
+            return None
+
+        # Text field
+        if ftype == 'text':
+            if key in (10, 13, curses.KEY_ENTER):
+                self._commit(fid)
+                self.cur = (self.cur + 1) % n
+                return None
+            buf = self.buffers.get(fid, self.values.get(fid, ''))
+            if key in (curses.KEY_BACKSPACE, 127, 8):
+                self.buffers[fid] = buf[:-1]
+            elif 32 <= key <= 126:
+                self.buffers[fid] = buf + chr(key)
+            return None
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+
+    def run(self) -> Optional[dict]:
+        curses.curs_set(0)
+        self._init_colors()
+        curses.halfdelay(1)   # 100ms timeout for TV animation
+        while True:
+            self._draw()
+            key = self.stdscr.getch()
+            if key == curses.ERR:
+                self.tv.tick(iw=16)
+                continue
+            result = self._handle_key(key)
+            if result == 'launch':
+                if self._validate():
+                    return self.values
+            elif result == 'cancel':
+                return None
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def _exec_srun(values: dict) -> None:
+    cmd = build_command(values)
+    print(f"Launching: {cmd}\n")
+    args = shlex.split(cmd)
+    os.execvp(args[0], args)
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+
+    if '-h' in argv or '--help' in argv:
+        print("Usage: launch-interactive [-d|--default] [-h|--help]")
+        print()
+        print("  -d, --default   Launch immediately with default settings (no TUI)")
+        print("  -h, --help      Show this help")
+        print()
+        d = DEFAULTS
+        print(f"  Defaults: cluster={d['cluster']}  nodes={d['nodes']}"
+              f"  cores={d['cores']}  mem={d['mem_gb']}GB"
+              f"  time={d['time_h']}h{d['time_m']:02d}m  gpus={d['gpus']}")
+        sys.exit(0)
+
+    if '-d' in argv or '--default' in argv:
+        _exec_srun(DEFAULTS)
+        return
+
+    # Check terminal size before entering curses
+    try:
+        cols, rows = os.get_terminal_size()
+    except OSError:
+        cols, rows = 80, 24
+    if rows < MIN_TERM_H or cols < MIN_TERM_W:
+        print(f"Terminal too small (need {MIN_TERM_W}x{MIN_TERM_H}, "
+              f"have {cols}x{rows}). Please resize and retry.", file=sys.stderr)
+        sys.exit(1)
+
+    values = DEFAULTS.copy()
+    try:
+        result = curses.wrapper(lambda s: SlurmForm(s, values).run())
+    except KeyboardInterrupt:
+        print("Cancelled.")
+        sys.exit(0)
+
+    if result is None:
+        print("Cancelled.")
+        sys.exit(0)
+
+    _exec_srun(result)
+
+
+if __name__ == '__main__':
+    main()
